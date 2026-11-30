@@ -229,8 +229,13 @@ class YeelightDaemon:
         self.shared = max(1, shared)  # 同时连接此设备的 daemon 数量，用于分摊命令配额
         self.sock = None
         self.running = True
-        self.interrupted = False  # 效果中断标志
+        self.interrupted = False  # 全局停止标志（只由 stop() 置位）
         self.effect_thread = None  # 当前效果线程
+        self.effect_state = None   # 当前效果对应的状态（用于去重）
+        # 每个效果有自己的「世代号」：启动新效果就 +1，旧效果发现世代对不上
+        # 就自行退出。这样新效果不会因为共享布尔量被重置而「复活」旧效果。
+        self._effect_gen = 0
+        self._effect_tls = threading.local()
         self.command_count = 0
         self.last_command_time = 0
         self.lock = threading.Lock()  # 保护 socket 操作
@@ -514,12 +519,15 @@ class YeelightDaemon:
         time.sleep(0.2)
 
     def check_interrupted(self):
-        """检查是否被中断"""
+        """当前效果是否应停止：被更新的效果取代，或 daemon 要退出"""
+        gen = getattr(self._effect_tls, "gen", None)
+        if gen is not None and gen != self._effect_gen:
+            return True
         return self.interrupted or not self.running
 
     def interrupt(self):
-        """中断当前效果"""
-        self.interrupted = True
+        """中断当前效果（推进世代号，旧效果会在下一个检查点退出）"""
+        self._effect_gen += 1
 
     def send_pixels_with_mark(self, grid):
         """发送像素并标记实例编号"""
@@ -935,42 +943,21 @@ class YeelightDaemon:
             time.sleep(random.uniform(0.45, 0.55))
 
     def effect_done(self):
-        """柔和蓝色渐入渐出"""
+        """柔和蓝色渐入渐出
+
+        帧数刻意压到很少：设备限速 1 条命令/秒，帧数直接等于时长。
+        原来 26 帧 = 29 秒，看起来像 DONE 一直挂着不走。
+        现在 6 帧 ≈ 6 秒：渐入 → 保持 → 渐出到黑。
+        """
         color = (0, 60, 120)
 
-        # 渐入
-        steps_in = 8
-        for i in range(1, steps_in + 1):
+        def at(level):
+            return tuple(int(c * level) for c in color)
+
+        for level in (0.5, 1.0, 1.0, 1.0, 0.5, 0.0):
             if self.check_interrupted():
                 return
-            brightness = i / steps_in
-            tc = (int(color[0] * brightness), int(color[1] * brightness), int(color[2] * brightness))
-            grid = render_centered("DONE", tc)
-            self.send_pixels_with_mark(grid)
-            time.sleep(0.15)
-
-        # 保持显示 2 秒
-        for _ in range(10):
-            if self.check_interrupted():
-                return
-            grid = render_centered("DONE", color)
-            self.send_pixels_with_mark(grid)
-            time.sleep(0.2)
-
-        # 渐出
-        steps_out = 8
-        for i in range(steps_out, 0, -1):
-            if self.check_interrupted():
-                return
-            brightness = i / steps_out
-            tc = (int(color[0] * brightness), int(color[1] * brightness), int(color[2] * brightness))
-            grid = render_centered("DONE", tc)
-            self.send_pixels_with_mark(grid)
-            time.sleep(0.15)
-
-        # 渐出最后一帧仍可能看得见字形；清屏交给配额轮播，但先灭掉避免长期留字
-        if not self.check_interrupted():
-            self.send_pixels_with_mark([(0, 0, 0)] * 100)
+            self.send_pixels_with_mark(render_centered("DONE", at(level)))
 
     def effect_wait(self, duration=300):
         """紫色波浪"""
@@ -1044,24 +1031,38 @@ class YeelightDaemon:
     # 命令处理
     # ========================================================================
 
-    def run_effect(self, state, duration=5.0):
-        """运行效果（在独立线程中）"""
-        self.interrupted = False  # 重置中断标志
+    def run_effect(self, state, duration=5.0, gen=None):
+        """运行效果（在独立线程中）
+
+        注意：这里不能重置中断标志 —— 那会把上一个本该退出的效果「复活」
+        （它和新效果共用一个布尔量）。世代号在 check_interrupted 里比较。
+        """
+        self._effect_tls.gen = gen
         # 效果抢过了屏幕，回来后需要重画一次配额条
         self.display_needs_repaint = True
-        # 效果会重配设备模式（尤其 complete 的 start_cf），需要重新接管
-        self.direct_mode_ready = False
 
         try:
-            # 对于点阵效果，确保先进入 direct mode
-            # complete 使用内置效果，不需要 direct mode
-            if state not in ["complete", "off", "minimax"]:
-                self.send_command("stop_cf", [])  # 停止内置效果
-                time.sleep(0.1)
-                self.send_command("set_power", ["on"])
-                time.sleep(0.1)
-                self.send_command("activate_fx_mode", [{"mode": "direct"}])
+            # complete 用 start_cf 切到内置效果，之后必须重新接管 direct mode
+            if state == "complete":
+                self.direct_mode_ready = False
+
+            # 对于点阵效果，确保先进入 direct mode。
+            # 如果已经接管过（direct_mode_ready=True）就跳过 —— 省 3 条命令（≈3 秒）。
+            # complete 使用内置效果，不需要 direct mode。
+            if state not in ("complete", "off", "minimax") and not self.direct_mode_ready:
+                if self.check_interrupted():
+                    return
+                ok = self.send_command("stop_cf", [])  # 停止内置效果
+                if not ok or self.check_interrupted():
+                    return
+                ok = self.send_command("set_power", ["on"])
+                if not ok or self.check_interrupted():
+                    return
+                ok = self.send_command("activate_fx_mode", [{"mode": "direct"}])
+                if not ok or self.check_interrupted():
+                    return
                 time.sleep(0.2)
+                self.direct_mode_ready = True
 
             handlers = {
                 "start": lambda: self.effect_start(duration),
@@ -1096,13 +1097,21 @@ class YeelightDaemon:
             return {"status": "error", "message": f"Unknown state: {state}"}
 
         with self.command_lock:
-            # 中断当前效果
-            if self.effect_thread and self.effect_thread.is_alive():
-                self.interrupt()
-                self.effect_thread.join(timeout=1.0)  # 等待最多 1 秒
+            # 同一个效果还在跑时，重复的同一状态不重放：
+            # 否则一次工具风暴会把 DONE 从头重放很多轮。
+            if (self.effect_thread and self.effect_thread.is_alive()
+                    and self.effect_state == state):
+                return {"status": "ok"}
 
-            # 启动新效果线程
-            self.effect_thread = threading.Thread(target=self.run_effect, args=(state, duration))
+            # 推进世代号取代旧效果，并等它退出（preamble 是可中断的，通常很快）
+            self.interrupt()
+            gen = self._effect_gen
+            if self.effect_thread and self.effect_thread.is_alive():
+                self.effect_thread.join(timeout=2.0)
+
+            self.effect_state = state
+            self.effect_thread = threading.Thread(
+                target=self.run_effect, args=(state, duration, gen))
             self.effect_thread.daemon = True
             self.effect_thread.start()
 
