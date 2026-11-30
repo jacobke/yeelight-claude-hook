@@ -8,6 +8,8 @@ Yeelight Daemon - 保持 TCP 长连接，支持效果中断
 """
 
 import socket
+import select
+import errno
 import json
 import base64
 import dataclasses
@@ -35,6 +37,18 @@ DEFAULT_PORT = 55443
 SOCKET_PATH = "/tmp/yeelight.sock"
 ROWS, COLS = 5, 20
 
+# 连接设备与断线重连策略
+CONNECT_TIMEOUT = 5.0          # connect() / send() 的 socket 超时
+READER_POLL = 1.0              # reader 线程轮询可读的间隔（用 select，不改 socket 超时）
+# 退避：整机断网时曾每秒重连一次、刷出三万多行日志（占全日志 69%）。
+# 失败后指数退避，避免无谓重试和日志洪泛。
+RECONNECT_BACKOFF_BASE = 1.0        # 一般错误
+RECONNECT_BACKOFF_TIMEOUT_BASE = 2.0  # 设备不应答（ETIMEDOUT）
+RECONNECT_BACKOFF_NET_BASE = 5.0      # 没路由（ENETUNREACH/EHOSTUNREACH），整机断网
+RECONNECT_BACKOFF_MAX = 60.0          # 退避上限
+RECONNECT_LOG_INTERVAL = 30.0         # 失败日志限流窗口（秒）
+SEND_MAX_RETRY_WAIT = 3.0             # 单次调用内最多等这么久再重试
+
 # Unix socket 服务端参数
 # LISTEN_BACKLOG: 连接队列深度。Claude Code 的 hook 会在短时间内连发多条命令，
 #   队列太浅会直接 ECONNREFUSED，而客户端静默吞掉异常，命令就这么丢了。
@@ -43,6 +57,19 @@ LISTEN_BACKLOG = 64
 #   不继承监听 socket 的超时 —— 不设超时的话，一个「连上但不发数据」的客户端
 #   会永久占住单线程的 accept 循环，整个 daemon 卡死。
 CLIENT_TIMEOUT = 2.0
+
+
+def log(msg, level="INFO"):
+    """写一条带时间戳的日志到 stderr。
+
+    全部诊断日志一律走 stderr 并立即 flush：
+    - stdout 是块缓冲的，launchd 重定向到文件时会攒在 8KB 缓冲里，
+      导致日志 mtime 停滞、内容与 stderr 交错乱序；
+    - 没有时间戳的话，事后排查「哪一次断网」只能靠行数推测。
+    """
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{ts} [{level}] {msg}", file=sys.stderr, flush=True)
+
 
 # 所有可用的效果状态
 def blend_grids(a, b, alpha):
@@ -208,6 +235,12 @@ class YeelightDaemon:
         self.last_command_time = 0
         self.lock = threading.Lock()  # 保护 socket 操作
         self.reader_thread = None  # 后台读取线程，防止设备 send buffer 填满导致假死
+        # 断线重连退避状态
+        self._failure_count = 0        # 连续失败次数
+        self._backoff_delay = 0.0      # 当前退避时长（秒）
+        self._next_connect_at = 0.0    # 这个时刻之前不再尝试连接
+        self._last_failure_log_at = 0.0  # 上次打失败日志的时刻（用于限流）
+        self._suppressed_failures = 0  # 被日志限流省略的失败次数
         # 命令间隔：默认 1 秒（每秒 1 命令 = 60/分钟）。
         # 共享模式下按 daemon 数量均分：shared=2 → 每 2 秒 1 命令（30/分钟）
         self.command_interval = float(self.shared)
@@ -260,13 +293,12 @@ class YeelightDaemon:
             try:
                 access, refresh = cursor_plan.read_local_tokens(cursor_state_db or None)
             except cursor_plan.CursorError as e:
-                print("Cursor page disabled: %s" % e, file=sys.stderr, flush=True)
+                log("Cursor page disabled: %s" % e)
                 access, refresh = "", ""
             self.cursor_access_token = access
             self.cursor_refresh_token = refresh
         if cursor_enabled and not self.cursor_access_token:
-            print("Cursor page disabled (not signed in to Cursor)",
-                  file=sys.stderr, flush=True)
+            log("Cursor page disabled (not signed in to Cursor)")
         self.cursor_enabled = cursor_enabled and bool(self.cursor_access_token)
         self.cursor_used = 0.0
         self.cursor_remaining = None
@@ -297,19 +329,79 @@ class YeelightDaemon:
         return grid
 
     def connect(self):
-        """连接设备"""
+        """连接设备。失败时记录退避，返回 False（不会抛异常）。"""
+        sock = None
         try:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.settimeout(5)
-            self.sock.connect((self.ip, self.port))
-            print(f"Connected to {self.ip}:{self.port}", file=sys.stderr, flush=True)
-            # 连接成功后启动后台 reader 线程，持续清空设备 TCP send buffer
-            # 否则长时间运行后设备会因 send buffer 填满而假死
-            self._start_reader()
-            return True
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(CONNECT_TIMEOUT)
+            sock.connect((self.ip, self.port))
         except Exception as e:
-            print(f"Connection failed: {e}", file=sys.stderr, flush=True)
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            # 不能留下半成品 socket，否则 send_command 里的 `if not self.sock`
+            # 会以为连接还在，接着在一个没连上的 socket 上发送
+            self.sock = None
+            self._record_failure(e, "Connection failed")
             return False
+
+        self.sock = sock
+        if self._failure_count:
+            log(f"Reconnected to {self.ip}:{self.port} "
+                f"after {self._failure_count} failed attempts")
+        else:
+            log(f"Connected to {self.ip}:{self.port}")
+        self._reset_backoff()
+        # 连接成功后启动后台 reader 线程，持续清空设备 TCP send buffer
+        # 否则长时间运行后设备会因 send buffer 填满而假死
+        self._start_reader()
+        return True
+
+    # ------------------------------------------------------------------
+    # 断线重连退避
+    # ------------------------------------------------------------------
+
+    def _classify_error(self, exc):
+        """把连接/发送错误归类，决定退避基数"""
+        code = getattr(exc, "errno", None)
+        if code in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+            return RECONNECT_BACKOFF_NET_BASE
+        if code == errno.ETIMEDOUT or isinstance(exc, socket.timeout):
+            return RECONNECT_BACKOFF_TIMEOUT_BASE
+        return RECONNECT_BACKOFF_BASE
+
+    def _record_failure(self, exc, context):
+        """记录一次失败：推进退避窗口，按限流打日志"""
+        self._failure_count += 1
+        base = self._classify_error(exc)
+        if self._backoff_delay <= 0:
+            self._backoff_delay = base
+        else:
+            self._backoff_delay = min(self._backoff_delay * 2, RECONNECT_BACKOFF_MAX)
+        self._next_connect_at = time.time() + self._backoff_delay
+        self._log_rate_limited(
+            f"{context}: {exc}（{self._backoff_delay:.0f}s 后重试）")
+
+    def _log_rate_limited(self, msg, level="WARN"):
+        """失败日志限流：每个窗口最多打一行，其余折叠成计数"""
+        now = time.time()
+        if now - self._last_failure_log_at < RECONNECT_LOG_INTERVAL:
+            self._suppressed_failures += 1
+            return
+        if self._suppressed_failures:
+            msg = f"{msg}（此前 {self._suppressed_failures} 次同类失败已省略）"
+            self._suppressed_failures = 0
+        log(msg, level)
+        self._last_failure_log_at = now
+
+    def _reset_backoff(self):
+        self._failure_count = 0
+        self._backoff_delay = 0.0
+        self._next_connect_at = 0.0
+        self._last_failure_log_at = 0.0
+        self._suppressed_failures = 0
 
     def _start_reader(self):
         """启动后台 reader 线程"""
@@ -331,25 +423,26 @@ class YeelightDaemon:
                 time.sleep(0.5)
                 continue
             try:
-                sock.settimeout(1.0)
+                # 用 select 轮询可读，不改写共享 socket 的超时。
+                # 之前这里每秒 sock.settimeout(1.0)，把 send 的超时也拖成了 1 秒，
+                # 造成满屏 "Send failed: timed out"。
+                readable, _, _ = select.select([sock], [], [], READER_POLL)
+                if not readable:
+                    continue
                 data = sock.recv(4096)
                 if not data:
                     # 设备主动关闭连接，让 send_command 的重连逻辑接管
-                    print("Device closed connection (reader detected)", file=sys.stderr, flush=True)
+                    log("Device closed connection (reader detected)")
                     self.close()
                     time.sleep(1)
-            except socket.timeout:
-                continue
-            except Exception as e:
+            except (OSError, ValueError) as e:
                 if self.running:
-                    print(f"Reader error: {e}", file=sys.stderr, flush=True)
+                    self._log_rate_limited(f"Reader error: {e}")
                 time.sleep(1)
 
     def reconnect(self):
         """重连"""
         self.close()
-        self.direct_mode_ready = False
-        time.sleep(1)
         return self.connect()
 
     def close(self):
@@ -364,6 +457,10 @@ class YeelightDaemon:
     def send_command(self, method, params, retry=True):
         """发送命令（带频率限制和自动重连）"""
         with self.lock:
+            # 退避窗口内直接失败：不尝试连接、不打日志，避免断网时每秒重试刷屏
+            if time.time() < self._next_connect_at:
+                return False
+
             # 频率限制：间隔由 self.command_interval 决定（默认 1 秒）
             # 多 daemon 共享同一台设备时，按 shared 数均分配额
             now = time.time()
@@ -373,16 +470,16 @@ class YeelightDaemon:
 
             cmd = {"id": int(time.time() * 1000) % 10000, "method": method, "params": params}
 
-            # 尝试发送（最多尝试 3 次）
-            max_attempts = 3
+            # 尝试发送（retry 时最多 3 次）
+            max_attempts = 3 if retry else 1
             for attempt in range(max_attempts):
+                if attempt and time.time() < self._next_connect_at:
+                    return False
                 try:
                     # 检查并建立连接
                     if not self.sock:
                         if not self.connect():
-                            if attempt < max_attempts - 1:
-                                time.sleep(1)
-                                continue
+                            # connect() 已记录失败并推进退避窗口
                             return False
 
                     self.sock.send((json.dumps(cmd) + "\r\n").encode())
@@ -391,11 +488,15 @@ class YeelightDaemon:
                     return True
 
                 except Exception as e:
-                    print(f"Send failed (attempt {attempt + 1}): {e}", file=sys.stderr, flush=True)
+                    self._record_failure(e, f"Send failed (attempt {attempt + 1})")
                     self.close()
                     if attempt < max_attempts - 1:
-                        print(f"Reconnecting in 1 second...", file=sys.stderr, flush=True)
-                        time.sleep(1)
+                        delay = self._next_connect_at - time.time()
+                        if delay > SEND_MAX_RETRY_WAIT:
+                            # 退避已拉长，别在本次调用里干等，交给下次调用
+                            return False
+                        if delay > 0:
+                            time.sleep(delay)
                     continue
 
             return False
@@ -443,7 +544,7 @@ class YeelightDaemon:
         try:
             snapshot = minimax.fetch_quota(self.minimax_api_key, self.minimax_api_base)
         except minimax.MinimaxError as e:
-            print("MiniMax fetch failed: %s" % e, file=sys.stderr, flush=True)
+            log("MiniMax fetch failed: %s" % e)
             # 失败也要等一个轮询周期再重试
             self.minimax_last_fetch_at = now
             return self.minimax_snapshot
@@ -467,7 +568,7 @@ class YeelightDaemon:
             balance = deepseek.fetch_balance(self.deepseek_api_key,
                                              self.deepseek_api_base)
         except deepseek.DeepSeekError as e:
-            print("DeepSeek fetch failed: %s" % e, file=sys.stderr, flush=True)
+            log("DeepSeek fetch failed: %s" % e)
             self.deepseek_last_fetch_at = now
             if self.deepseek_balance is None:
                 return None
@@ -506,7 +607,7 @@ class YeelightDaemon:
         try:
             used, remaining = self._fetch_cursor_usage()
         except cursor_plan.CursorError as e:
-            print("Cursor fetch failed: %s" % e, file=sys.stderr, flush=True)
+            log("Cursor fetch failed: %s" % e)
             self.cursor_last_fetch_at = now
             if self.cursor_remaining is None:
                 return None
@@ -769,12 +870,12 @@ class YeelightDaemon:
             try:
                 self.display_tick()
             except Exception as e:
-                print("Display loop error: %s" % e, file=sys.stderr, flush=True)
+                log("Display loop error: %s" % e)
 
     def start_display_thread(self):
         """启动显示线程（两个数据源都不可用时不启动）"""
         if not (self.minimax_enabled or self.deepseek_enabled or self.cursor_enabled):
-            print("Display disabled (no API key)", file=sys.stderr, flush=True)
+            log("Display disabled (no API key)")
             return
         self.display_thread = threading.Thread(target=self.display_loop, daemon=True)
         self.display_thread.start()
@@ -920,7 +1021,7 @@ class YeelightDaemon:
         """立即绘制一次配额条（调试 / 手动刷新用）"""
         snapshot = self.minimax_snapshot_if_available()
         if snapshot is None:
-            print("No MiniMax data available", file=sys.stderr, flush=True)
+            log("No MiniMax data available")
             return
         self.paint_minimax(snapshot)
 
@@ -1014,7 +1115,7 @@ class YeelightDaemon:
         server.bind(SOCKET_PATH)
         server.listen(LISTEN_BACKLOG)
         server.settimeout(1.0)
-        print(f"Listening on {SOCKET_PATH}", file=sys.stderr, flush=True)
+        log(f"Listening on {SOCKET_PATH}")
 
         try:
             while self.running:
@@ -1034,13 +1135,12 @@ class YeelightDaemon:
                                 # （yeelight-client.py 发完就关，不读响应）
                                 pass
                     except socket.timeout:
-                        print("Client timeout: no data received",
-                              file=sys.stderr, flush=True)
+                        log("Client timeout: no data received")
                     except (BrokenPipeError, ConnectionResetError):
                         # 客户端在收发过程中断开，属正常用法
                         pass
                     except Exception as e:
-                        print(f"Client error: {e}", file=sys.stderr, flush=True)
+                        log(f"Client error: {e}")
                     finally:
                         client.close()
                 except socket.timeout:
@@ -1049,7 +1149,7 @@ class YeelightDaemon:
             server.close()
             os.unlink(SOCKET_PATH)
             self.close()
-            print("Daemon stopped", file=sys.stderr, flush=True)
+            log("Daemon stopped")
 
     def stop(self):
         self.running = False
@@ -1104,8 +1204,7 @@ def main():
         return 0
 
     if not settings.ip:
-        print("Error: device IP not specified (use --ip or config.json)",
-              file=sys.stderr)
+        log("Error: device IP not specified (use --ip or config.json)", "ERROR")
         return 1
 
     daemon = YeelightDaemon(
@@ -1122,7 +1221,7 @@ def main():
         settings.cursor_poll_interval, settings.cursor_alternate_interval)
 
     def signal_handler(sig, frame):
-        print("\nShutting down...", file=sys.stderr, flush=True)
+        log("Shutting down...")
         daemon.stop()
 
     signal.signal(signal.SIGINT, signal_handler)
