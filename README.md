@@ -94,6 +94,11 @@ dollars when the API returns them, otherwise used/remaining percentages
   not write tokens back. The first read may prompt for Keychain access.
 - Same undocumented billing API the Cursor app uses; response shape can change.
 - Large values alternate on one page, same as the DeepSeek page.
+- **Proxy:** because the daemon usually runs under launchd, it does not inherit
+  shell proxy variables. If the Cursor API is blocked on your network, set
+  `"cursor": { "proxy": "http://127.0.0.1:7890" }`, the `CURSOR_PROXY` env var,
+  or `--cursor-proxy`. Without a proxy the daemon connects directly and the API
+  may answer HTTP 403.
 - Disable with `--no-cursor` or `"cursor": { "enabled": false }` (omit `cursor` = off).
 
 ## Quick Start

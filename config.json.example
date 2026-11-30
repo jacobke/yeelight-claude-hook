@@ -24,7 +24,8 @@
     "access_token": "",
     "state_db": "",
     "poll_interval": 300,
-    "alternate_interval": 5
+    "alternate_interval": 5,
+    "proxy": ""
   },
   "rotation": {
     "interval": 10,

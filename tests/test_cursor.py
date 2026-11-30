@@ -159,6 +159,67 @@ class TestFetchPeriodUsage(unittest.TestCase):
             cursor_plan.refresh_access_token("refresh-me")
 
 
+class TestProxySupport(unittest.TestCase):
+    def setUp(self):
+        self._orig_urlopen = cursor_plan.urllib.request.urlopen
+        self._orig_build_opener = cursor_plan.urllib.request.build_opener
+
+    def tearDown(self):
+        cursor_plan.urllib.request.urlopen = self._orig_urlopen
+        cursor_plan.urllib.request.build_opener = self._orig_build_opener
+
+    def test_fetch_uses_proxy_opener(self):
+        payload = json.dumps(period_body(totalPercentUsed=10)).encode()
+        captured = {}
+
+        class FakeOpener:
+            def open(self, request, timeout=None):
+                captured["url"] = request.full_url
+                return FakeResponse(payload)
+
+        def fake_build_opener(handler):
+            captured["proxies"] = handler.proxies
+            return FakeOpener()
+
+        cursor_plan.urllib.request.build_opener = fake_build_opener
+        cursor_plan.urllib.request.urlopen = lambda *a, **k: self.fail(
+            "urlopen must not be used when a proxy is configured")
+
+        used, remaining = cursor_plan.fetch_period_usage(
+            "dummy-token", proxy="http://127.0.0.1:7890")
+        self.assertAlmostEqual(used, 10.0)
+        self.assertAlmostEqual(remaining, 90.0)
+        self.assertEqual(captured["proxies"],
+                         {"http": "http://127.0.0.1:7890",
+                          "https": "http://127.0.0.1:7890"})
+
+    def test_refresh_uses_proxy_opener(self):
+        payload = json.dumps({"access_token": "new-token"}).encode()
+        captured = {}
+
+        class FakeOpener:
+            def open(self, request, timeout=None):
+                captured["url"] = request.full_url
+                return FakeResponse(payload)
+
+        def fake_build_opener(handler):
+            captured["proxies"] = handler.proxies
+            return FakeOpener()
+
+        cursor_plan.urllib.request.build_opener = fake_build_opener
+        cursor_plan.urllib.request.urlopen = lambda *a, **k: self.fail(
+            "urlopen must not be used when a proxy is configured")
+
+        self.assertEqual(
+            cursor_plan.refresh_access_token(
+                "refresh-me", proxy="http://127.0.0.1:7890"),
+            "new-token")
+        self.assertIn("/oauth/token", captured["url"])
+        self.assertEqual(captured["proxies"],
+                         {"http": "http://127.0.0.1:7890",
+                          "https": "http://127.0.0.1:7890"})
+
+
 class TestUnsealToken(unittest.TestCase):
     def test_plaintext_passes_through(self):
         self.assertEqual(cursor_plan.unseal_token("eyJ.plain.jwt", "ignored"), "eyJ.plain.jwt")
