@@ -41,8 +41,12 @@ class FakeThread:
 
 
 def make_daemon(**overrides):
-    """构造一个不连接设备的 daemon 实例（只填调度相关字段）"""
-    daemon = daemon_module.YeelightDaemon.__new__(daemon_module.YeelightDaemon)
+    """构造一个不连接设备的 daemon 实例
+
+    走真正的 __init__（它不会连接设备），这样新增的字段不会漏掉；
+    下面再按需覆盖调度相关的取值。
+    """
+    daemon = daemon_module.YeelightDaemon(ip="203.0.113.1")
     daemon.minimax_enabled = True
     daemon.display_needs_repaint = True
     daemon.last_effect_finished_at = 0.0
@@ -58,6 +62,9 @@ def make_daemon(**overrides):
     daemon.effect_thread = None
     daemon.painted = []
     daemon.paint_minimax = lambda snapshot: daemon.painted.append(snapshot)
+    # 拦掉真实网络：收集发出的像素网格，不做任何连接
+    daemon.pixels = []
+    daemon.send_pixels = lambda grid: daemon.pixels.append(grid)
     daemon.deepseek_enabled = False
     daemon.deepseek_api_key = ""
     daemon.deepseek_api_base = deepseek_module.DEFAULT_API_BASE
@@ -111,11 +118,21 @@ class TestMinimaxTick(unittest.TestCase):
         self.assertTrue(d.display_tick())
         self.assertEqual(len(d.painted), 1)
 
-    def test_no_snapshot_keeps_screen_untouched(self):
+    def test_no_snapshot_blacks_out_pending_hook_frame(self):
+        """配额接口全挂、但有未收尾的 hook 帧时，应把屏幕涂黑（见 b621130）"""
         d = make_daemon()
         d.minimax_snapshot_if_available = lambda now=None: None
+        self.assertTrue(d.display_tick())
+        self.assertEqual(len(d.pixels), 1)
+        # 除实例编号那一格，其余应为黑色
+        dark = [px for i, px in enumerate(d.pixels[0]) if i != 79]
+        self.assertTrue(all(px == (0, 0, 0) for px in dark))
+
+    def test_no_snapshot_leaves_screen_when_nothing_pending(self):
+        d = make_daemon(display_needs_repaint=False)
+        d.minimax_snapshot_if_available = lambda now=None: None
         self.assertFalse(d.display_tick())
-        self.assertEqual(d.painted, [])
+        self.assertEqual(d.pixels, [])
 
     def test_unchanged_snapshot_does_not_repaint(self):
         d = make_daemon(display_needs_repaint=False,
