@@ -234,6 +234,7 @@ class YeelightDaemon:
         self.command_count = 0
         self.last_command_time = 0
         self.lock = threading.Lock()  # 保护 socket 操作
+        self.command_lock = threading.Lock()  # 串行化命令处理（可能来自多个客户端线程）
         self.reader_thread = None  # 后台读取线程，防止设备 send buffer 填满导致假死
         # 断线重连退避状态
         self._failure_count = 0        # 连续失败次数
@@ -1083,22 +1084,27 @@ class YeelightDaemon:
             self.reset_page_after_effect(self.last_effect_finished_at)
 
     def handle_command(self, cmd):
-        """处理命令"""
+        """处理命令
+
+        串行化：命令可能来自并发的客户端线程，而它们都在改同一个
+        effect_thread，必须加锁。
+        """
         state = cmd.get("state")
         duration = cmd.get("duration", 5.0)
 
         if state not in VALID_STATES:
             return {"status": "error", "message": f"Unknown state: {state}"}
 
-        # 中断当前效果
-        if self.effect_thread and self.effect_thread.is_alive():
-            self.interrupt()
-            self.effect_thread.join(timeout=1.0)  # 等待最多 1 秒
+        with self.command_lock:
+            # 中断当前效果
+            if self.effect_thread and self.effect_thread.is_alive():
+                self.interrupt()
+                self.effect_thread.join(timeout=1.0)  # 等待最多 1 秒
 
-        # 启动新效果线程
-        self.effect_thread = threading.Thread(target=self.run_effect, args=(state, duration))
-        self.effect_thread.daemon = True
-        self.effect_thread.start()
+            # 启动新效果线程
+            self.effect_thread = threading.Thread(target=self.run_effect, args=(state, duration))
+            self.effect_thread.daemon = True
+            self.effect_thread.start()
 
         return {"status": "ok"}
 
@@ -1121,28 +1127,10 @@ class YeelightDaemon:
             while self.running:
                 try:
                     client, _ = server.accept()
-                    try:
-                        # accept 返回的 socket 是阻塞的，不继承上面的 1 秒超时
-                        client.settimeout(CLIENT_TIMEOUT)
-                        data = client.recv(1024).decode()
-                        if data:
-                            cmd = json.loads(data)
-                            result = self.handle_command(cmd)
-                            try:
-                                client.send((json.dumps(result) + "\n").encode())
-                            except (BrokenPipeError, ConnectionResetError):
-                                # 客户端不等响应直接关闭是正常用法
-                                # （yeelight-client.py 发完就关，不读响应）
-                                pass
-                    except socket.timeout:
-                        log("Client timeout: no data received")
-                    except (BrokenPipeError, ConnectionResetError):
-                        # 客户端在收发过程中断开，属正常用法
-                        pass
-                    except Exception as e:
-                        log(f"Client error: {e}")
-                    finally:
-                        client.close()
+                    # 每个连接一个线程：handle_command 中断旧效果时最多要 join 1 秒，
+                    # 放在 accept 循环里会把这些客户端一个个堵住。
+                    threading.Thread(target=self._handle_client, args=(client,),
+                                     daemon=True).start()
                 except socket.timeout:
                     continue
         finally:
@@ -1150,6 +1138,31 @@ class YeelightDaemon:
             os.unlink(SOCKET_PATH)
             self.close()
             log("Daemon stopped")
+
+    def _handle_client(self, client):
+        """处理单个客户端连接（在独立线程中运行）"""
+        try:
+            # accept 返回的 socket 是阻塞的，不继承监听 socket 的 1 秒超时
+            client.settimeout(CLIENT_TIMEOUT)
+            data = client.recv(1024).decode()
+            if data:
+                cmd = json.loads(data)
+                result = self.handle_command(cmd)
+                try:
+                    client.send((json.dumps(result) + "\n").encode())
+                except (BrokenPipeError, ConnectionResetError):
+                    # 客户端不等响应直接关闭是正常用法
+                    # （yeelight-client.py 发完就关，不读响应）
+                    pass
+        except socket.timeout:
+            log("Client timeout: no data received")
+        except (BrokenPipeError, ConnectionResetError):
+            # 客户端在收发过程中断开，属正常用法
+            pass
+        except Exception as e:
+            log(f"Client error: {e}")
+        finally:
+            client.close()
 
     def stop(self):
         self.running = False

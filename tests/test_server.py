@@ -117,6 +117,45 @@ class UnixSocketServerTestCase(unittest.TestCase):
         finally:
             silent.close()
 
+    def test_slow_command_does_not_block_other_clients(self):
+        """一个慢命令（中断旧效果最多要 join 1 秒）不应阻塞其他客户端"""
+        started = threading.Event()
+        calls = {"n": 0}
+
+        def handle(cmd):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                started.set()
+                time.sleep(0.8)
+            return {"status": "ok"}
+
+        self.daemon.handle_command = handle
+
+        def fire_slow():
+            s = self._connect()
+            try:
+                s.send(b'{"state":"done"}')
+                s.recv(1024)
+            except OSError:
+                pass
+            finally:
+                s.close()
+
+        t = threading.Thread(target=fire_slow, daemon=True)
+        t.start()
+        self.assertTrue(started.wait(3), "慢命令没有开始执行")
+
+        began = time.time()
+        reply = self._request()
+        elapsed = time.time() - began
+        t.join(timeout=3)
+
+        self.assertIn(b'"status"', reply)
+        self.assertLess(
+            elapsed, 0.5,
+            "慢命令把其他客户端阻塞了 %.1fs（accept 循环被 handle_command 占住）" % elapsed,
+        )
+
     def test_listen_backlog_is_large_enough_for_hook_bursts(self):
         """突发 hook 调用不能因为 backlog 太小被直接拒绝"""
         backlog = getattr(daemon_module, "LISTEN_BACKLOG", 5)
