@@ -426,6 +426,138 @@ class TestPageRotation(unittest.TestCase):
 
         self.assertEqual(len(calls), 2)
 
+    def test_cursor_fetch_passes_proxy(self):
+        d = make_daemon(cursor_enabled=True, cursor_access_token="tok")
+        d.cursor_proxy = "http://127.0.0.1:7890"
+        seen = {}
+        original = daemon_module.cursor_plan.fetch_period_usage
+
+        def fake_fetch(token, api_base, proxy=None):
+            seen["proxy"] = proxy
+            return (4.0, 16.0)
+
+        daemon_module.cursor_plan.fetch_period_usage = fake_fetch
+        try:
+            self.assertEqual(d.cursor_values_if_available(now=1000.0),
+                             (4.0, 16.0))
+        finally:
+            daemon_module.cursor_plan.fetch_period_usage = original
+
+        self.assertEqual(seen["proxy"], "http://127.0.0.1:7890")
+
+    def test_cursor_auth_error_reloads_local_token(self):
+        d = make_daemon(cursor_enabled=True, cursor_access_token="old-token",
+                        cursor_state_db="/tmp/state.vscdb")
+        d.cursor_refresh_token = ""
+        seen = []
+        original_fetch = daemon_module.cursor_plan.fetch_period_usage
+        original_read = daemon_module.cursor_plan.read_local_tokens
+
+        def fake_fetch(token, api_base, proxy=None):
+            seen.append(token)
+            if token == "old-token":
+                raise cursor_plan.CursorAuthError("expired")
+            return (4.0, 16.0)
+
+        def fake_read(path):
+            self.assertEqual(path, "/tmp/state.vscdb")
+            return ("new-token", "")
+
+        daemon_module.cursor_plan.fetch_period_usage = fake_fetch
+        daemon_module.cursor_plan.read_local_tokens = fake_read
+        try:
+            self.assertEqual(d.cursor_values_if_available(now=1000.0),
+                             (4.0, 16.0))
+        finally:
+            daemon_module.cursor_plan.fetch_period_usage = original_fetch
+            daemon_module.cursor_plan.read_local_tokens = original_read
+
+        self.assertEqual(seen, ["old-token", "new-token"])
+        self.assertEqual(d.cursor_access_token, "new-token")
+
+    def test_cursor_auth_error_refreshes_when_disk_token_unchanged(self):
+        d = make_daemon(cursor_enabled=True, cursor_access_token="old-token")
+        d.cursor_refresh_token = ""
+        seen = []
+        refreshed = []
+        original_fetch = daemon_module.cursor_plan.fetch_period_usage
+        original_read = daemon_module.cursor_plan.read_local_tokens
+        original_refresh = daemon_module.cursor_plan.refresh_access_token
+
+        def fake_fetch(token, api_base, proxy=None):
+            seen.append(token)
+            if token == "old-token":
+                raise cursor_plan.CursorAuthError("expired")
+            return (4.0, 16.0)
+
+        def fake_read(path):
+            return ("old-token", "refresh-me")
+
+        def fake_refresh(refresh_token, api_base, proxy=None):
+            refreshed.append(refresh_token)
+            return "fresh-token"
+
+        daemon_module.cursor_plan.fetch_period_usage = fake_fetch
+        daemon_module.cursor_plan.read_local_tokens = fake_read
+        daemon_module.cursor_plan.refresh_access_token = fake_refresh
+        try:
+            self.assertEqual(d.cursor_values_if_available(now=1000.0),
+                             (4.0, 16.0))
+        finally:
+            daemon_module.cursor_plan.fetch_period_usage = original_fetch
+            daemon_module.cursor_plan.read_local_tokens = original_read
+            daemon_module.cursor_plan.refresh_access_token = original_refresh
+
+        self.assertEqual(seen, ["old-token", "fresh-token"])
+        self.assertEqual(refreshed, ["refresh-me"])
+        self.assertEqual(d.cursor_refresh_token, "refresh-me")
+
+    def test_cursor_auth_error_reraises_when_reload_fails(self):
+        d = make_daemon(cursor_enabled=True, cursor_access_token="old-token")
+        d.cursor_refresh_token = ""
+        original_fetch = daemon_module.cursor_plan.fetch_period_usage
+        original_read = daemon_module.cursor_plan.read_local_tokens
+
+        def fake_fetch(token, api_base, proxy=None):
+            raise cursor_plan.CursorAuthError("expired")
+
+        def fake_read(path):
+            raise cursor_plan.CursorError("keychain locked")
+
+        daemon_module.cursor_plan.fetch_period_usage = fake_fetch
+        daemon_module.cursor_plan.read_local_tokens = fake_read
+        try:
+            with self.assertRaises(cursor_plan.CursorAuthError):
+                d._fetch_cursor_usage()
+        finally:
+            daemon_module.cursor_plan.fetch_period_usage = original_fetch
+            daemon_module.cursor_plan.read_local_tokens = original_read
+
+    def test_cursor_non_auth_error_does_not_reload(self):
+        d = make_daemon(cursor_enabled=True, cursor_access_token="old-token")
+        d.cursor_refresh_token = ""
+        read_calls = []
+        original_fetch = daemon_module.cursor_plan.fetch_period_usage
+        original_read = daemon_module.cursor_plan.read_local_tokens
+
+        def fake_fetch(token, api_base, proxy=None):
+            raise cursor_plan.CursorError("boom")
+
+        def fake_read(path):
+            read_calls.append(path)
+            return ("new-token", "")
+
+        daemon_module.cursor_plan.fetch_period_usage = fake_fetch
+        daemon_module.cursor_plan.read_local_tokens = fake_read
+        try:
+            with self.assertRaises(cursor_plan.CursorError):
+                d._fetch_cursor_usage()
+        finally:
+            daemon_module.cursor_plan.fetch_period_usage = original_fetch
+            daemon_module.cursor_plan.read_local_tokens = original_read
+
+        self.assertEqual(read_calls, [])
+
     def test_rotates_to_cursor_after_deepseek(self):
         d = self._daemon_with_both_pages(page="deepseek", page_started_at=0.0,
                                          cursor_enabled=True)
@@ -439,7 +571,7 @@ class TestPageRotation(unittest.TestCase):
         calls = []
         original = daemon_module.cursor_plan.fetch_period_usage
 
-        def failing_fetch(token, api_base):
+        def failing_fetch(token, api_base, proxy=None):
             calls.append(1)
             raise cursor_plan.CursorError("boom")
 

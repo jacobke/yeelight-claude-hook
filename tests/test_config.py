@@ -20,7 +20,8 @@ def make_args(**overrides):
         minimax_api_key=None, minimax_api_base=None, minimax_interval=None,
         no_minimax=False,
         deepseek_api_key=None, deepseek_api_base=None, no_deepseek=False,
-        cursor_access_token=None, cursor_api_base=None, no_cursor=False,
+        cursor_access_token=None, cursor_api_base=None, cursor_proxy=None,
+        no_cursor=False,
         rotation_interval=None, transition_frames=None,
     )
     defaults.update(overrides)
@@ -254,6 +255,25 @@ class TestDeepSeekSettings(unittest.TestCase):
         self.assertEqual(s.cursor_state_db, "")
         self.assertEqual(s.cursor_poll_interval, 300)
         self.assertEqual(s.cursor_alternate_interval, 5)
+        self.assertEqual(s.cursor_proxy, "")
+
+    def test_cursor_proxy_precedence(self):
+        cfg = {"cursor": {"proxy": "http://from-config:7890"}}
+        self.assertEqual(
+            app_config.resolve_settings(make_args(), cfg, env={},
+                                        claude_token="").cursor_proxy,
+            "http://from-config:7890")
+        self.assertEqual(
+            app_config.resolve_settings(
+                make_args(), cfg, env={"CURSOR_PROXY": "http://from-env:7890"},
+                claude_token="").cursor_proxy,
+            "http://from-env:7890")
+        self.assertEqual(
+            app_config.resolve_settings(
+                make_args(cursor_proxy="http://from-cli:7890"), cfg,
+                env={"CURSOR_PROXY": "http://from-env:7890"},
+                claude_token="").cursor_proxy,
+            "http://from-cli:7890")
 
     def test_cursor_token_precedence(self):
         cfg = {"cursor": {"access_token": "from-config", "api_base": "https://example.test",

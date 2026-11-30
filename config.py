@@ -47,6 +47,7 @@ class Settings:
     cursor_state_db: str
     cursor_poll_interval: int
     cursor_alternate_interval: int
+    cursor_proxy: str
     rotation_interval: int
     rotation_transition_frames: int
 
@@ -255,6 +256,15 @@ def resolve_settings(args, config, env=None, claude_token="", claude_env=None):
     if cursor_alternate_interval is None:
         cursor_alternate_interval = cursor_plan.ALTERNATE_INTERVAL_DEFAULT
 
+    # Cursor 是境外服务；launchd 启动的 daemon 拿不到 shell 里的
+    # http_proxy/https_proxy，所以允许在配置或环境里显式指定代理
+    cursor_proxy = (
+        getattr(args, "cursor_proxy", None)
+        or env.get("CURSOR_PROXY")
+        or cursor_cfg.get("proxy")
+        or ""
+    )
+
     if getattr(args, "no_cursor", False):
         cursor_enabled = False
     elif "enabled" in cursor_cfg:
@@ -284,6 +294,7 @@ def resolve_settings(args, config, env=None, claude_token="", claude_env=None):
         cursor_state_db=cursor_state_db,
         cursor_poll_interval=cursor_poll_interval,
         cursor_alternate_interval=cursor_alternate_interval,
+        cursor_proxy=cursor_proxy,
         rotation_interval=rotation_interval,
         rotation_transition_frames=transition_frames,
     )

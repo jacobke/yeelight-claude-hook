@@ -121,7 +121,16 @@ def parse_period_usage(body):
     return _clamp_dollars(included), _clamp_dollars(remaining)
 
 
-def _request(url, payload, headers, timeout, auth_error=False):
+def _open(request, timeout, proxy=None):
+    """发请求。配置了代理时显式走代理，否则沿用 urllib 的环境/系统代理"""
+    if proxy:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        return opener.open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+def _request(url, payload, headers, timeout, auth_error=False, proxy=None):
     try:
         request = urllib.request.Request(
             url,
@@ -133,7 +142,7 @@ def _request(url, payload, headers, timeout, auth_error=False):
         raise CursorError("Cursor API 地址非法: %s" % e) from e
 
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open(request, timeout, proxy) as response:
             raw = response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         if auth_error and e.code in (401, 403):
@@ -153,7 +162,8 @@ def _request(url, payload, headers, timeout, auth_error=False):
     return body
 
 
-def fetch_period_usage(access_token, api_base=DEFAULT_API_BASE, timeout=10.0):
+def fetch_period_usage(access_token, api_base=DEFAULT_API_BASE, timeout=10.0,
+                       proxy=None):
     """请求当前账期用量 → (已用, 剩余)。失败抛 CursorError / CursorAuthError"""
     if not access_token:
         raise CursorError("未登录 Cursor")
@@ -168,11 +178,13 @@ def fetch_period_usage(access_token, api_base=DEFAULT_API_BASE, timeout=10.0):
         },
         timeout,
         auth_error=True,
+        proxy=proxy,
     )
     return parse_period_usage(body)
 
 
-def refresh_access_token(refresh_token, api_base=DEFAULT_API_BASE, timeout=10.0):
+def refresh_access_token(refresh_token, api_base=DEFAULT_API_BASE, timeout=10.0,
+                         proxy=None):
     """用 refresh token 换新的 access token。失败抛 CursorError"""
     if not refresh_token:
         raise CursorAuthError("没有 Cursor refresh token")
@@ -186,6 +198,7 @@ def refresh_access_token(refresh_token, api_base=DEFAULT_API_BASE, timeout=10.0)
         },
         {"Content-Type": "application/json"},
         timeout,
+        proxy=proxy,
     )
     if body.get("shouldLogout"):
         raise CursorAuthError("Cursor 登录已失效，需要在 Cursor 里重新登录")

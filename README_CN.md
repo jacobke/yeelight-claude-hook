@@ -100,6 +100,7 @@ row0 |█████···············|
 
 - 不需要单独的 API key。daemon 只读本机 Cursor 的登录态。新版 Cursor 把 token 加密存在 `state.vscdb` 里，daemon 用钥匙串中的 Cursor Safe Storage 解开，不会把 token 写回去。第一次读取时 macOS 可能会询问是否允许访问钥匙串
 - 接口是 Cursor 客户端自己用的账单接口，官方没有把它做成稳定的公开 API，字段以后可能会变
+- **代理：** daemon 通常由 launchd 启动，不会继承 shell 里的代理环境变量。如果网络访问不了 Cursor API，在配置里加 `"cursor": { "proxy": "http://127.0.0.1:7890" }`，或设 `CURSOR_PROXY` 环境变量，或用 `--cursor-proxy`。不配代理时代码会直连，接口可能返回 HTTP 403
 - 金额较大、一行放不下时，和 DeepSeek 页一样改成轮流显示
 - 关闭：`--no-cursor` 或 `"cursor": { "enabled": false }`（不设 `cursor` 段时也为关闭）
 

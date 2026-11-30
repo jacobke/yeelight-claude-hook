@@ -222,7 +222,8 @@ class YeelightDaemon:
                  cursor_access_token="",
                  cursor_state_db="",
                  cursor_poll_interval=cursor_plan.POLL_INTERVAL_DEFAULT,
-                 cursor_alternate_interval=cursor_plan.ALTERNATE_INTERVAL_DEFAULT):
+                 cursor_alternate_interval=cursor_plan.ALTERNATE_INTERVAL_DEFAULT,
+                 cursor_proxy=""):
         self.ip = ip
         self.port = port
         self.instance = instance  # 实例编号 (0=不显示, 1-20=显示位置)
@@ -295,6 +296,8 @@ class YeelightDaemon:
         self.cursor_refresh_token = ""
         self.cursor_poll_interval = cursor_poll_interval
         self.cursor_alternate_interval = cursor_alternate_interval
+        self.cursor_proxy = cursor_proxy or ""
+        self.cursor_state_db = cursor_state_db or ""
         if cursor_enabled and not self.cursor_access_token:
             try:
                 access, refresh = cursor_plan.read_local_tokens(cursor_state_db or None)
@@ -589,18 +592,47 @@ class YeelightDaemon:
         self.deepseek_last_fetch_at = now
         return (self.deepseek_spend, self.deepseek_balance)
 
+    def _reload_cursor_token(self):
+        """重新读取本机 Cursor 登录态；拿到不同的 access token 时返回 True"""
+        try:
+            access, refresh = cursor_plan.read_local_tokens(
+                self.cursor_state_db or None)
+        except cursor_plan.CursorError as e:
+            log("Cursor token reload failed: %s" % e)
+            return False
+        if refresh:
+            self.cursor_refresh_token = refresh
+        if access and access != self.cursor_access_token:
+            self.cursor_access_token = access
+            return True
+        return False
+
     def _fetch_cursor_usage(self):
-        """拉当前账期用量。access token 失效时用内存中的 refresh token 换一次"""
+        """拉当前账期用量。
+
+        Cursor 会自己刷新本地登录态，daemon 启动时读到的 token 可能已经过期。
+        鉴权失败时先重读 state.vscdb；没有新 token 再用 refresh token 换一次。
+        """
         try:
             return cursor_plan.fetch_period_usage(
-                self.cursor_access_token, self.cursor_api_base)
-        except cursor_plan.CursorAuthError:
+                self.cursor_access_token, self.cursor_api_base,
+                proxy=self.cursor_proxy)
+        except cursor_plan.CursorAuthError as auth_error:
+            if self._reload_cursor_token():
+                try:
+                    return cursor_plan.fetch_period_usage(
+                        self.cursor_access_token, self.cursor_api_base,
+                        proxy=self.cursor_proxy)
+                except cursor_plan.CursorAuthError:
+                    pass
             if not self.cursor_refresh_token:
-                raise
+                raise auth_error
             self.cursor_access_token = cursor_plan.refresh_access_token(
-                self.cursor_refresh_token, self.cursor_api_base)
+                self.cursor_refresh_token, self.cursor_api_base,
+                proxy=self.cursor_proxy)
             return cursor_plan.fetch_period_usage(
-                self.cursor_access_token, self.cursor_api_base)
+                self.cursor_access_token, self.cursor_api_base,
+                proxy=self.cursor_proxy)
 
     def cursor_values_if_available(self, now=None):
         """取 (本周期已用, 剩余额度)；不可用时返回 None"""
@@ -1200,6 +1232,8 @@ def main():
     parser.add_argument("--cursor-access-token", default=None,
                         help="Cursor access token（默认读取本机 Cursor 登录态）")
     parser.add_argument("--cursor-api-base", default=None, help="Cursor API 域名")
+    parser.add_argument("--cursor-proxy", default=None,
+                        help="访问 Cursor API 用的 HTTP 代理（如 http://127.0.0.1:7890）")
     parser.add_argument("--no-cursor", action="store_true", help="关闭 Cursor 余量页")
     parser.add_argument("--rotation-interval", type=int, default=None,
                         help="两页轮播间隔（秒，默认 10）")
@@ -1240,7 +1274,8 @@ def main():
         settings.rotation_interval, settings.rotation_transition_frames,
         settings.cursor_enabled, settings.cursor_api_base,
         settings.cursor_access_token, settings.cursor_state_db,
-        settings.cursor_poll_interval, settings.cursor_alternate_interval)
+        settings.cursor_poll_interval, settings.cursor_alternate_interval,
+        settings.cursor_proxy)
 
     def signal_handler(sig, frame):
         log("Shutting down...")
